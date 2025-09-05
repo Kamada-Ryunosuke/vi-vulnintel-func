@@ -1,6 +1,6 @@
-import os, json, logging, datetime as dt, urllib.request, urllib.parse, xml.etree.ElementTree as ET
-import azure.functions as func
+import logging, urllib.request, urllib.parse, xml.etree.ElementTree as ET
 import os, json, re, hashlib
+import azure.functions as func
 from datetime import datetime, timezone, timedelta
 from azure.cosmos import CosmosClient, PartitionKey
 from azure.cosmos.exceptions import CosmosResourceNotFoundError
@@ -138,8 +138,8 @@ def run_pipeline():
     if max_issued: _set_watermark(max_issued)
 
 
-def _utc_ts(): return dt.datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-def _utc_date(): return dt.datetime.utcnow().strftime("%Y-%m-%d")
+def _utc_ts():   return _utcnow().strftime("%Y%m%d_%H%M%S")
+def _utc_date(): return _utcnow().strftime("%Y-%m-%d")
 
 def _http_get(url, timeout=30):
     with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -160,7 +160,7 @@ def _container_to_blob_url(container_sas_url: str, blob_name: str) -> str:
 
 def _save_text(prefix: str, records: list[dict]):
     assert BLOB_SAS_URL, "BLOB_SAS_URL is not set"
-    now_utc = datetime.datetime.utcnow().replace(microsecond=0).isoformat()+"Z"
+    now_utc = _utcnow().replace(microsecond=0).isoformat().replace("+00:00", "Z")
     blob_name = f"{prefix}/{_utc_date()}/vuln_{_utc_ts()}.txt"
     lines = [f"[type=vuln] count={len(records)} ts={now_utc} (UTC)"]
     sep = "-"*60

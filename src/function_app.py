@@ -2,6 +2,7 @@ import logging, urllib.request, urllib.parse, xml.etree.ElementTree as ET
 import os, json, re, hashlib
 import azure.functions as func
 from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
 from azure.cosmos import CosmosClient, PartitionKey
 from azure.cosmos.exceptions import CosmosResourceNotFoundError
 
@@ -33,25 +34,78 @@ print(f"[cosmos:init] db={DB_NAME} container={CONTAINER}")
 def _utcnow(): return datetime.now(timezone.utc)
 def _sha1(s: str) -> str: return hashlib.sha1(s.encode("utf-8")).hexdigest()
 
+def _has_invalid_utc_offset(value):
+    # Both stdlib parsers normalize overflowing offset components, e.g. +0060.
+    # Validate the written components before that normalization loses evidence.
+    match = re.search(r"[+-](\d{2})(?::?(\d{2}))?(?::?(\d{2}))?(?:[.,]\d+)?\s*$", value)
+    return bool(match and match.start() >= 10 and (
+        int(match[1]) > 23 or int(match[2] or 0) > 59 or int(match[3] or 0) > 59
+    ))
+
+def _parse_utc_datetime(value):
+    """Read ISO 8601/RFC 2822 dates; legacy dates without a zone mean UTC."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if _has_invalid_utc_offset(value):
+        return None
+    try:
+        try:
+            # Explicit conversion also supports Python versions before 3.11.
+            dt = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        except ValueError:
+            # Remove RFC comments (including nested comments) before checking
+            # the zone. The email parser silently treats unknown zones as naive.
+            rfc_value = value
+            while True:
+                uncommented = re.sub(r"\([^()]*\)", "", rfc_value)
+                if uncommented == rfc_value:
+                    break
+                rfc_value = uncommented
+            numeric_zone = re.search(r"[+-](\d+)\s*$", rfc_value)
+            if (numeric_zone and len(numeric_zone[1]) != 4) or _has_invalid_utc_offset(rfc_value):
+                return None
+            dt = parsedate_to_datetime(rfc_value)
+            if dt.tzinfo is None:
+                time_suffix = re.search(r"\b\d{1,2}:\d{2}(?::\d{2})?(.*)$", rfc_value)
+                if time_suffix is None or time_suffix[1].strip() not in ("", "-0000"):
+                    return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
 # ===== ウォーターマーク =====
 def _wm_key(): return "WM:JVN"
 def _get_watermark():
     if not WM_ENABLE: return None
     try:
         doc = _container.read_item(item=_wm_key(), partition_key=_wm_key())
-        return datetime.fromisoformat(doc.get("last_issued_utc"))
+        watermark = _parse_utc_datetime(doc.get("last_issued_utc"))
+        if watermark is None:
+            logging.warning("JVN watermark date is missing or invalid; fetching without a date filter")
+        return watermark
     except CosmosResourceNotFoundError:
+        logging.warning("JVN watermark is missing; fetching without a date filter")
         return None
 def _set_watermark(dt_iso: str):
     if not WM_ENABLE: return
-    _container.upsert_item({"id":_wm_key(),"cve_id":_wm_key(),"last_issued_utc":dt_iso})
+    dt = _parse_utc_datetime(dt_iso)
+    if dt is None:
+        raise ValueError("Cannot save an invalid JVN watermark date")
+    # Reprocessing the overlap window must not move an existing watermark back.
+    previous = _get_watermark()
+    if previous is not None:
+        dt = max(dt, previous)
+    _container.upsert_item({"id":_wm_key(),"cve_id":_wm_key(),"last_issued_utc":dt.isoformat()})
 
 # ===== 正規化（JVNアイテム→台帳JSON）=====
 def _normalize_jvn(it: dict) -> dict:
     text = f"{it.get('title','')}\n{it.get('description','')}\n{it.get('link','')}"
     m = re.search(r"CVE-\d{4}-\d{4,7}", text)
     cve = m.group(0) if m else None
-    issued = it.get("issued")
+    issued = _parse_utc_datetime(it.get("issued"))
     src_hash = _sha1(f"{it.get('title','')}|{it.get('description','')}|{it.get('link','')}")
     # CVEが無い時は URL を id にせず、ハッシュ化して禁止文字を回避
     safe_id = cve if cve else f"UNK-{_sha1(it.get('link') or it.get('title') or src_hash)}"
@@ -60,7 +114,7 @@ def _normalize_jvn(it: dict) -> dict:
         "cve_id": cve or "UNKNOWN",                 # パーティションキー
         "source": {"type":"JVN","url":it.get("link")},
         "title": it.get("title"),
-        "published": issued[:10] if issued else None,
+        "published": issued.date().isoformat() if issued else None,
         "first_seen_utc": _utcnow().isoformat(),
         "last_seen_utc": _utcnow().isoformat(),
         "source_hash": src_hash,
@@ -105,6 +159,10 @@ def _process_one(it: dict) -> bool:
 
     if old:
         new_doc["first_seen_utc"] = old.get("first_seen_utc", new_doc["first_seen_utc"])
+        if new_doc["published"] is None:
+            old_published = _parse_utc_datetime(old.get("published"))
+            if old_published is not None:
+                new_doc["published"] = old_published.date().isoformat()
         new_doc["references"] = sorted(list(set((old.get("references") or []) + (new_doc.get("references") or []))))
         if not do_enrich:
             for k in ("overview_ja","impact_scope","severity","cvss","summary_done","summary_model","summary_hash"):
@@ -119,13 +177,20 @@ def _process_one(it: dict) -> bool:
 
 def _fetch_jvn_with_watermark(max_items=20):
     since = _get_watermark()
-    if since: since = since - timedelta(hours=int(WM_BACKHOURS))
+    if since:
+        try:
+            since = since - timedelta(hours=int(WM_BACKHOURS))
+        except OverflowError:
+            since = datetime.min.replace(tzinfo=timezone.utc)
     items = _fetch_jvn(max_items=max_items)  # 既存の取得関数を流用
     if since:
-        def _parse(s):
-            try: return datetime.fromisoformat((s or "").replace("Z","+00:00"))
-            except: return None
-        items = [x for x in items if _parse(x.get("issued")) and _parse(x["issued"]) >= since]
+        filtered = []
+        for item in items:
+            issued = _parse_utc_datetime(item.get("issued"))
+            # An unknown date cannot prove that an item has already been seen.
+            if issued is None or issued >= since:
+                filtered.append(item)
+        items = filtered
     return items
 
 def run_pipeline():
@@ -133,9 +198,10 @@ def run_pipeline():
     max_issued = None
     for it in items:
         _process_one(it)
-        if it.get("issued") and (not max_issued or it["issued"] > max_issued):
-            max_issued = it["issued"]
-    if max_issued: _set_watermark(max_issued)
+        issued = _parse_utc_datetime(it.get("issued"))
+        if issued is not None and (max_issued is None or issued > max_issued):
+            max_issued = issued
+    if max_issued is not None: _set_watermark(max_issued.isoformat())
 
 
 def _utc_ts():   return _utcnow().strftime("%Y%m%d_%H%M%S")
@@ -212,9 +278,14 @@ def _fetch_jvn(max_items=10):
                     "description","{http://purl.org/rss/1.0/}description",
                     "{http://www.w3.org/2005/Atom}summary","{http://www.w3.org/2005/Atom}content"
                 ])
-                issued = _ft(it, [
+                issued = None
+                for date_field in [
                     "{http://purl.org/dc/terms/}issued","{http://purl.org/dc/elements/1.1/}date","pubDate"
-                ])
+                ]:
+                    parsed = _parse_utc_datetime(it.findtext(date_field))
+                    if parsed is not None:
+                        issued = parsed.isoformat()
+                        break
                 if title or link or description:
                     items.append({
                         "title": title,
@@ -253,12 +324,13 @@ def _summarize_if_possible(items):
             except Exception as e:
                 logging.warning("AOAI summarize failed: %s", e)
 
-        # Blob出力の互換フィールド名を維持（publishedAt は issued のコピー）
+        # Blob出力の互換フィールド名を維持し、公開日時もUTCに統一する。
+        issued = _parse_utc_datetime(x.get("issued"))
         out.append({
             "source":"JVN iPedia",
             "title":x.get("title",""),
             "url":x.get("link",""),
-            "publishedAt":x.get("issued",""),
+            "publishedAt":issued.isoformat() if issued else "",
             "summary":summary
         })
     return out
@@ -289,4 +361,3 @@ def vuln_run_now(req: func.HttpRequest) -> func.HttpResponse:
     except Exception as e:
         logging.exception("vuln_run_now error: %s", e)
         return func.HttpResponse(json.dumps({"ok":False,"error":str(e)}), status_code=500, mimetype="application/json")
-        

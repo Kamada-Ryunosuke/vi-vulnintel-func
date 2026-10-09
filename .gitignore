@@ -1,11 +1,21 @@
-__pycache__/
-*.pyc
+# Python
+**/__pycache__/
+*.py[cod]
+*.pyd
+*.so
+
+# virtualenv / env (どの階層でも無視)
 .venv/
+**/.venv/
+.env
+
+# Azure Functions / build artifacts
+build/
+**/.python_packages/
 local.settings.json
-bin/
-obj/
-.vscode/
-.DS_Store
-Thumbs.db
 *.zip
-*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
